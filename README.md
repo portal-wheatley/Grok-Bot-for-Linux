@@ -121,7 +121,8 @@ nix run github:portal-wheatley/Grok-Bot-for-Linux#harness
 It runs Grok Bot and, every second, records memory (system, GNOME Shell,
 Grok Bot), whether the screen is locked or the displays are off, and how
 many Wayland messages Grok Bot sends. When GNOME Shell's memory rises by
-2 GB within 10 seconds, or free memory drops below 2 GB, it saves a
+2 GB within 10 seconds, or free memory drops below 2 GB while GNOME
+Shell's memory is growing (or below 512 MB in any case), it saves a
 snapshot, stops Grok Bot so the desktop survives, and keeps measuring
 for 90 seconds to see if GNOME Shell lets the memory go.
 

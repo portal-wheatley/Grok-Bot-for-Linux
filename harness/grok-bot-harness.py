@@ -354,9 +354,10 @@ def write_trip_snapshot(out, gs_pid, gb_pids, tap, history):
 def stop_grok_bot(main_pid, pids_fn, events):
     """Stop Grok Bot within about 5 s.
 
-    The main process gets SIGTERM first and shuts its helpers down itself:
-    killing the helpers first makes it abort, because it sees its GPU
-    process die and fails to restart it.
+    The main process gets SIGTERM first, so it can shut its helpers down
+    itself: killing the helpers first makes it abort, because it sees its
+    GPU process die and fails to restart it. The grace period is short,
+    because GNOME Shell can grow by about 1 GB a second meanwhile.
     """
     def wait(seconds):
         deadline = time.time() + seconds
@@ -370,7 +371,7 @@ def stop_grok_bot(main_pid, pids_fn, events):
             os.kill(main_pid, signal.SIGTERM)
         except OSError:
             pass
-        wait(2)
+        wait(0.5)
     pids = pids_fn()
     if pids:
         events.add("KILL", f"SIGTERM to {len(pids)} Grok Bot processes")
@@ -414,7 +415,7 @@ def run(args):
     events.add("INFO", f"grok-bot={args.grok_bot} args={' '.join(args.grok_args) or '-'}")
     events.add("INFO", f"kernel={os.uname().release} machine={os.uname().machine} {gnome_version}")
     events.add("INFO", f"trip: GNOME Shell shmem +{args.trip_rise} MB in {args.trip_window} s, "
-                       f"or MemAvailable < {args.trip_avail} MB; kill={'no' if args.no_kill else 'yes'}")
+                       f"or MemAvailable < {args.trip_avail} MB while it grows, or < 512 MB; kill={'no' if args.no_kill else 'yes'}")
     print(f"[harness] If the session crashes, log back in and run:\n"
           f"  nix run github:portal-wheatley/Grok-Bot-for-Linux#harness -- --report {out}",
           flush=True)
@@ -528,7 +529,11 @@ def run(args):
             if rise > args.trip_rise * MB:
                 reason = (f"{'GNOME Shell' if gs_cg_shmem is not None else 'system'} shared memory "
                           f"rose {round(rise / MB)} MB in {len(rises) - 1} s")
-            elif mem.get("MemAvailable", 1 << 62) < args.trip_avail * MB:
+            elif mem.get("MemAvailable", 1 << 62) < args.trip_avail * MB and rise > 512 * MB:
+                # Low memory alone is not the bug: other apps can cause it.
+                reason = (f"MemAvailable down to {round(mem['MemAvailable'] / MB)} MB while "
+                          f"GNOME Shell shared memory rose {round(rise / MB)} MB")
+            elif mem.get("MemAvailable", 1 << 62) < 512 * MB:
                 reason = f"MemAvailable down to {round(mem['MemAvailable'] / MB)} MB"
             if reason:
                 tripped_at = time.time()
@@ -749,7 +754,7 @@ def main():
     parser.add_argument("--trip-window", type=int, default=10,
                         help="... within this many seconds (default 10)")
     parser.add_argument("--trip-avail", type=int, default=2048,
-                        help="also trip when MemAvailable drops below this many MB (default 2048)")
+                        help="also trip when MemAvailable drops below this many MB while GNOME Shell grows by 512 MB (default 2048); below 512 MB it always trips")
     parser.add_argument("--after-trip", type=int, default=90,
                         help="seconds to keep measuring after stopping Grok Bot (default 90)")
     parser.add_argument("--no-kill", action="store_true",
