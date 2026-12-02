@@ -351,17 +351,35 @@ def write_trip_snapshot(out, gs_pid, gb_pids, tap, history):
         "".join(f"{round(v / MB)}\t{p}\n" for v, p in lines[:30]))
 
 
-def stop_grok_bot(pids_fn, events):
+def stop_grok_bot(main_pid, pids_fn, events):
+    """Stop Grok Bot within about 5 s.
+
+    The main process gets SIGTERM first and shuts its helpers down itself:
+    killing the helpers first makes it abort, because it sees its GPU
+    process die and fails to restart it.
+    """
+    def wait(seconds):
+        deadline = time.time() + seconds
+        while time.time() < deadline and pids_fn():
+            time.sleep(0.1)
+
     pids = pids_fn()
-    events.add("KILL", f"SIGTERM to {len(pids)} Grok Bot processes")
-    for pid in pids:
+    if main_pid in pids:
+        events.add("KILL", f"SIGTERM to the main process ({len(pids)} Grok Bot processes)")
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(main_pid, signal.SIGTERM)
         except OSError:
             pass
-    deadline = time.time() + 5
-    while time.time() < deadline and pids_fn():
-        time.sleep(0.2)
+        wait(2)
+    pids = pids_fn()
+    if pids:
+        events.add("KILL", f"SIGTERM to {len(pids)} Grok Bot processes")
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        wait(3)
     left = pids_fn()
     if left:
         events.add("KILL", f"SIGKILL to {len(left)} processes still running")
@@ -521,7 +539,7 @@ def run(args):
                 except Exception as error:  # the kill below matters more than the snapshot
                     events.add("SNAPSHOT", f"failed: {error!r}")
                 if not args.no_kill:
-                    stop_grok_bot(lambda: grok_bot_pids(gb_cg), events)
+                    stop_grok_bot(child.pid, lambda: grok_bot_pids(gb_cg), events)
 
         if exited_at is None and child.poll() is not None and not gb_pids:
             exited_at = time.time()
@@ -530,7 +548,7 @@ def run(args):
             stopping = True
             if exited_at is None:
                 events.add("STOP", f"harness got {interrupted[0]}; stopping Grok Bot")
-                stop_grok_bot(lambda: grok_bot_pids(gb_cg), events)
+                stop_grok_bot(child.pid, lambda: grok_bot_pids(gb_cg), events)
         if exited_at is not None:
             settle = args.after_trip if tripped_at is not None and not interrupted else 5
             if time.time() - exited_at >= settle or len(interrupted) >= 2:
