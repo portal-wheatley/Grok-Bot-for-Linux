@@ -290,12 +290,12 @@ def follow_journal(sink, stop):
     return proc
 
 
-def grok_bot_pids(cg):
-    if cg is not None:
-        procs = read(cg / "cgroup.procs").split()
-        if procs:
-            return [int(p) for p in procs]
-    return [pid for pid, comm in processes() if comm == "grok-bot"]
+def grok_bot_pids(cgs):
+    """Grok Bot processes: everything in its cgroups, plus any grok-bot by name."""
+    pids = {pid for pid, comm in processes() if comm == "grok-bot"}
+    for cg in cgs:
+        pids.update(int(p) for p in read(cg / "cgroup.procs").split())
+    return sorted(pids)
 
 
 def write_trip_snapshot(out, gs_pid, gb_pids, tap, history):
@@ -456,6 +456,7 @@ def run(args):
     drm.write("time\tkey\tmb\n")
 
     gb_cg = None
+    gb_seen = set()
     gs_pid = None
     history = collections.deque(maxlen=60)
     window = collections.Counter()
@@ -470,16 +471,21 @@ def run(args):
     while True:
         started = time.time()
         tick += 1
-        if gb_cg is None or not (gb_cg / "cgroup.procs").exists():
-            cg = cgroup_of(child.pid)
-            gb_cg = cg if cg is not None and cg.name.endswith(".scope") and unit in cg.name else None
-            if gb_cg is not None and not gb_cg_reported:
-                gb_cg_reported = True
-                has_stat = (gb_cg / "memory.stat").exists()
-                events.add("INFO", f"Grok Bot cgroup {gb_cg} memory.stat={'yes' if has_stat else 'missing'}")
-            elif gb_cg is None and tick == 5 and not gb_cg_reported and child.poll() is None:
-                gb_cg_reported = True
-                events.add("INFO", f"Grok Bot cgroup not found; launcher pid {child.pid} is in {cg}")
+        # Grok Bot can move itself into its own app-grok\x2dbot-<pid>.scope
+        # after launch, so follow the main process wherever it goes.
+        cg = cgroup_of(child.pid) if child.poll() is None else None
+        if (cg is not None and cg != gb_cg and cg.name.endswith(".scope")
+                and (unit in cg.name or "grok" in cg.name)):
+            gb_cg = cg
+            gb_seen.add(cg)
+            has_stat = (gb_cg / "memory.stat").exists()
+            events.add("INFO", f"Grok Bot cgroup {gb_cg} memory.stat={'yes' if has_stat else 'missing'}")
+            gb_cg_reported = True
+        elif gb_cg is not None and not (gb_cg / "cgroup.procs").exists():
+            gb_cg = None
+        if gb_cg is None and tick == 5 and not gb_cg_reported and child.poll() is None:
+            gb_cg_reported = True
+            events.add("INFO", f"Grok Bot cgroup not found; launcher pid {child.pid} is in {cg}")
         if gs_pid is None or not Path(f"/proc/{gs_pid}").exists():
             gs_pid = find_gnome_shell()
             if gs_pid:
@@ -489,8 +495,17 @@ def run(args):
 
         mem = meminfo()
         gs_cg_shmem, gs_cg_current = cgroup_memory(cgroup_of(gs_pid)) if gs_pid else (None, None)
-        gb_cg_shmem, gb_cg_current = cgroup_memory(gb_cg)
-        gb_pids = grok_bot_pids(gb_cg)
+        # Helpers started before a move stay in the old scope: count every
+        # scope Grok Bot has been in that still exists.
+        gb_seen = {c for c in gb_seen if (c / "cgroup.procs").exists()}
+        gb_pids = grok_bot_pids(gb_seen)
+        gb_cg_shmem = gb_cg_current = None
+        for c in gb_seen:
+            shmem, current = cgroup_memory(c)
+            if shmem is not None:
+                gb_cg_shmem = (gb_cg_shmem or 0) + shmem
+            if current is not None:
+                gb_cg_current = (gb_cg_current or 0) + current
         counts = tap.take()
         history.append((clock(), counts))
         window.update(counts)
@@ -544,7 +559,7 @@ def run(args):
                 except Exception as error:  # the kill below matters more than the snapshot
                     events.add("SNAPSHOT", f"failed: {error!r}")
                 if not args.no_kill:
-                    stop_grok_bot(child.pid, lambda: grok_bot_pids(gb_cg), events)
+                    stop_grok_bot(child.pid, lambda: grok_bot_pids(gb_seen), events)
 
         if exited_at is None and child.poll() is not None and not gb_pids:
             exited_at = time.time()
@@ -553,7 +568,7 @@ def run(args):
             stopping = True
             if exited_at is None:
                 events.add("STOP", f"harness got {interrupted[0]}; stopping Grok Bot")
-                stop_grok_bot(child.pid, lambda: grok_bot_pids(gb_cg), events)
+                stop_grok_bot(child.pid, lambda: grok_bot_pids(gb_seen), events)
         if exited_at is not None:
             settle = args.after_trip if tripped_at is not None and not interrupted else 5
             if time.time() - exited_at >= settle or len(interrupted) >= 2:
